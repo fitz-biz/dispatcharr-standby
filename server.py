@@ -17,9 +17,10 @@ Dispatcharr reaches this through a stream profile whose command is curl, so
 nothing in the Dispatcharr image has to change.
 """
 import os
-import shutil
+import select
 import signal
 import subprocess
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -45,6 +46,17 @@ NS = 1_000_000_000
 PRIME_BYTES = int(os.environ.get("PRIME_BYTES", str(3 * 1024 * 1024)))
 NULL_TS_PACKET = bytes([0x47, 0x1F, 0xFF, 0x10]) + b"\xFF" * 184
 NULL_TS_BLOCK = NULL_TS_PACKET * 348  # ~64KB, a whole number of TS packets
+# A partial packet makes ExoPlayer lose sync and never recover.
+PRIME_BYTES -= PRIME_BYTES % len(NULL_TS_PACKET)
+
+# Seconds of pipeline silence before sending a null packet. Dispatcharr drops a
+# stream after 10s without data, and fallbacksrc needs TIMEOUT_S plus a source
+# restart to get the card up. Writing is also the only way to notice that the
+# client has gone and release its provider connection.
+KEEPALIVE_S = float(os.environ.get("KEEPALIVE_S", "1"))
+# Padding hides a hung pipeline from Dispatcharr's own health check, so past
+# this many seconds of silence close the stream and let Dispatcharr reconnect.
+HANG_S = float(os.environ.get("HANG_S", "20"))
 
 
 def _encoder_kind():
@@ -137,6 +149,41 @@ def build_pipeline(uri, width, height, bitrate):
     ]
 
 
+def relay(source, sink):
+    """Copy whole TS packets, padding with null packets while source is quiet."""
+    pending = b""
+    last_data = time.monotonic()
+    while True:
+        ready, _, _ = select.select([source], [], [], KEEPALIVE_S)
+        if not ready:
+            silent = time.monotonic() - last_data
+            if silent >= HANG_S:
+                print(f"pipeline silent for {silent:.0f}s, closing stream", flush=True)
+                return
+            sink.write(NULL_TS_PACKET)
+            continue
+        chunk = os.read(source.fileno(), 65536)
+        if not chunk:
+            return
+        last_data = time.monotonic()
+        pending += chunk
+        whole = len(pending) - len(pending) % len(NULL_TS_PACKET)
+        sink.write(pending[:whole])
+        pending = pending[whole:]
+
+
+def stop(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    proc.wait(timeout=5)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -172,9 +219,10 @@ class Handler(BaseHTTPRequestHandler):
         stderr = None if os.environ.get("DEBUG") else subprocess.DEVNULL
         proc = subprocess.Popen(
             build_pipeline(uri, width, height, bitrate), stdout=subprocess.PIPE,
-            stderr=stderr, start_new_session=True)
+            bufsize=0, stderr=stderr, start_new_session=True)
         self.send_response(200)
         self.send_header("Content-Type", "video/mp2t")
+        self.send_header("Connection", "close")
         self.end_headers()
         try:
             sent = 0
@@ -182,17 +230,13 @@ class Handler(BaseHTTPRequestHandler):
                 chunk = NULL_TS_BLOCK[:min(len(NULL_TS_BLOCK), PRIME_BYTES - sent)]
                 self.wfile.write(chunk)
                 sent += len(chunk)
-            shutil.copyfileobj(proc.stdout, self.wfile, 65536)
+            relay(proc.stdout, self.wfile)
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
             # The client (Plex, via Dispatcharr) hanging up must tear down the
             # whole pipeline, not leave gst-launch holding a provider connection.
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
-            proc.wait(timeout=5)
+            stop(proc)
 
 
 if __name__ == "__main__":
