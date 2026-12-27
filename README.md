@@ -103,8 +103,11 @@ arm64 under emulation costs far more than it is worth.
 | `BITRATE_KBPS` | `5000` | |
 | `TIMEOUT_S` | `2` | seconds before showing the card |
 | `RESTART_S` | `1` | seconds before retrying a stalled source |
-| `SLATE_TEXT` | `Starting soon` | baked in at build time |
-| `PRIME_BYTES` | `3145728` | null-packet burst to prime a buffering client |
+| `SLATE_TEXT` | `Standby` | card text, read by `make-slate.sh` at build time |
+| `SLATE_SECONDS` | `600` | card clip length, read by `make-slate.sh` at build time |
+| `PRIME_BYTES` | `3145728` | null-packet burst to prime a buffering client, rounded down to whole TS packets |
+| `KEEPALIVE_S` | `1` | seconds of silence before sending a null packet |
+| `HANG_S` | `20` | seconds of silence before closing the stream so the client reconnects |
 | `DEBUG` | unset | `1` surfaces pipeline stderr in the log |
 
 ### Why the priming burst
@@ -124,6 +127,25 @@ that every demuxer discards. Measured through Dispatcharr:
 
 Both still segment cleanly under Plex's copy-mode segmenter with a keyframe in
 segment 0. Set `PRIME_BYTES=0` for a consumer that does not buffer this way.
+
+### Holding the stream through a stall
+
+When the live feed stalls, the card takes over after `TIMEOUT_S` and stays up
+until the feed is decodable again. Two things keep the client connected:
+
+- **The card is a 10 minute clip.** `fallbacksrc` loops it by tearing it down
+  and restarting it, and a restart during a stall costs another `TIMEOUT_S` of
+  silence. With the original 5 second clip the output went quiet for over 10
+  seconds, which is where Dispatcharr gives up on a stream.
+- **Silence is padded with null packets.** This covers the wait before the card
+  appears. It also means a client that leaves mid-stall is noticed, so its
+  provider connection is released.
+
+Padding would hide a hung pipeline from Dispatcharr's health check, so after
+`HANG_S` of silence the sidecar closes the stream itself.
+
+With a 40 second stall and `TIMEOUT_S=5 RESTART_S=5`, the longest silence went
+from 10.6s to 1.1s, and the longest time without picture or sound to 4.9s.
 
 ## Wiring it to Dispatcharr
 
@@ -183,6 +205,19 @@ Two version constraints, both deliberate:
 - One pipeline per client, so concurrent viewers cost concurrent upstream
   connections. Mind your provider's connection cap.
 - Not tested behind Plex at scale.
+
+- A stall that spans the end of the card clip still sees a few seconds without
+  picture and a small backward timestamp jump. A dead channel hits this about
+  every 10 minutes.
+
+## Tests
+
+```sh
+python3 tests/test_relay.py              # no GStreamer needed
+python3 tests/stall_test.py server.py    # needs fallbacksrc, SLATE set to a card
+```
+
+CI runs both, the second inside the built image.
 
 ## License
 
